@@ -23,7 +23,7 @@ jobs:
       run:
         shell: ${{ matrix.shell }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install test modules
         run: |
@@ -33,7 +33,8 @@ jobs:
 
       - name: Lint
         run: |
-          $results = Invoke-ScriptAnalyzer -Path wow-backup.ps1, build/build.ps1 -Severity Error
+          $results = @('wow-backup.ps1', 'build/build.ps1', 'tests/wow-backup.Tests.ps1') |
+            ForEach-Object { Invoke-ScriptAnalyzer -Path $_ -Severity Error }
           $results | Format-Table -AutoSize
           if ($results) { exit 1 }
 
@@ -49,7 +50,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Build WoW-Backup.exe
         shell: powershell
@@ -63,7 +64,7 @@ jobs:
             ./build/build.ps1
           }
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: WoW-Backup
           path: build/WoW-Backup.exe
