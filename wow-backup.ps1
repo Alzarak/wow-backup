@@ -1,260 +1,736 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+Back up and restore World of Warcraft settings and addons.
+
+.DESCRIPTION
+Creates a .zip archive of the WTF, Interface and Fonts folders of one WoW version
+(_retail_, _classic_, _classic_era_, _ptr_, ...) and restores it again later.
+
+Works with Windows PowerShell 5.1 (built into Windows 10 and 11) and PowerShell 7.
+
+.PARAMETER WowPath
+Optional path to your World of Warcraft folder (the one containing _retail_, _classic_, ...).
+When omitted the script looks it up in the registry and in common install locations.
+
+.EXAMPLE
+powershell.exe -ExecutionPolicy Bypass -File .\wow-backup.ps1
+
+.EXAMPLE
+.\wow-backup.ps1 -WowPath "D:\Games\World of Warcraft"
+#>
+param(
+    [string]$WowPath
+)
+
 $ErrorActionPreference = "Stop"
-[void] [System.Reflection.Assembly]::LoadWithPartialName("System.Drawing")
-[void] [System.Reflection.Assembly]::LoadWithPartialName("System.Windows.Forms")
 
-function ExitScript() {
-    Read-Host -Prompt "Press <enter> or close this window to exit"
-    exit
+$script:ToolVersion = '2.0.0'
+$script:BackupFolders = @('WTF', 'Interface', 'Fonts')
+$script:MetadataFileName = 'wow-backup.json'
+$script:FlavorPattern = '^_[A-Za-z0-9_]+_$'
+
+# Known WoW version folders, in the order they are listed. Any other "_name_" folder
+# Blizzard adds later is still detected automatically, it just has no friendly label.
+$script:FlavorLabels = [ordered]@{
+    '_retail_'          = 'Retail'
+    '_ptr_'             = 'Retail PTR'
+    '_xptr_'            = 'Retail Experimental PTR'
+    '_beta_'            = 'Retail Beta'
+    '_classic_'         = 'Classic (progression)'
+    '_classic_ptr_'     = 'Classic PTR'
+    '_classic_beta_'    = 'Classic Beta'
+    '_anniversary_'     = 'Classic Anniversary'
+    '_classic_era_'     = 'Classic Era / Hardcore'
+    '_classic_era_ptr_' = 'Classic Era PTR'
 }
 
-function GetWowDir() {
-    $wow_dir_path = Join-Path -Path ${Env:ProgramFiles(x86)} -ChildPath "World of Warcraft"
-
-    if (Test-Path $wow_dir_path) {
-        $wow_dir = Get-Item $wow_dir_path
-        return $wow_dir
-    } else {
-        $wow_folder = New-Object System.Windows.Forms.FolderBrowserDialog
-        $wow_folder.Description = "Select your World of Warcraft installation directory."
-        $wow_folder.rootfolder = "MyComputer"
-        if ($wow_folder.ShowDialog() -eq "OK") {
-            $wow_dir = Get-Item $wow_folder.SelectedPath
-            return $wow_dir
-        } else {
-            return $null
-        }
-    }
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+if ($PSVersionTable.PSEdition -eq 'Desktop' -or $IsWindows) {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
 }
 
-function PerformBackup() {
-    $wow_dir_path = Join-Path -Path ${Env:ProgramFiles(x86)} -ChildPath "World of Warcraft"
+#region Core logic (no user interaction)
 
-    if (Test-Path $wow_dir_path) {
-        $wow_dir = Get-Item $wow_dir_path
-        Write-Output "Found WoW installation directory: $wow_dir"
-    } else {
-        $wow_folder = New-Object System.Windows.Forms.FolderBrowserDialog
-        $wow_folder.Description = "Select your World of Warcraft installation directory."
-        $wow_folder.rootfolder = "MyComputer"
-        if ($wow_folder.ShowDialog() -eq "OK") {
-            $wow_folder_path += $wow_folder.SelectedPath
-        } else {
-            Write-Output "No WoW directory selected, please try again."
-            ExitScript
-        }
-
-        $wow_dir = Get-Item $wow_folder_path
-        Write-Output "User selected WoW installation directory: $wow_dir"
+function Get-FlavorLabel {
+    param([string]$Name)
+    if ($Name -and $script:FlavorLabels.Contains($Name.ToLowerInvariant())) {
+        return $script:FlavorLabels[$Name.ToLowerInvariant()]
     }
+    return ''
+}
 
-    $user_dir = @(Get-ChildItem -Directory -Path $wow_dir -Filter "_*_" | `
-        Out-GridView -Title 'Chose a single version of WoW to backup...' -PassThru)
-
-    if (-Not $user_dir) {
-        Write-Output "No WoW version found/selected, please try again."
-        ExitScript
+function ConvertTo-FlavorFromFileName {
+    <# Gets the WoW version folder from a backup file name, e.g. "_classic_era_2026-11-29_14-05-00.zip". #>
+    param([string]$FileName)
+    if ($FileName -match '^(_[A-Za-z0-9_]+?_)(?=\d)') {
+        return $Matches[1].ToLowerInvariant()
     }
+    return $null
+}
 
-    $backup_dir_path = Join-Path -Path $wow_dir -ChildPath $user_dir.Name
+function ConvertTo-WowRoot {
+    <# Normalizes a registry value or user selection to the WoW root folder. #>
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    $p = $Path.Trim().Trim('"').TrimEnd('\', '/')
+    if ($p -match '\.exe$') { $p = Split-Path -Parent $p }
+    if ($p -and ((Split-Path -Leaf $p) -match $script:FlavorPattern)) { $p = Split-Path -Parent $p }
+    if ($p -match '^[A-Za-z]:$') { $p += '\' }
+    if ([string]::IsNullOrWhiteSpace($p)) { return $null }
+    return $p
+}
 
-    Write-Output "User selected directory: $backup_dir_path"
+function Test-WowRoot {
+    param([string]$Path)
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Container)) { return $false }
+    $flavors = @(Get-ChildItem -LiteralPath $Path -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $script:FlavorPattern })
+    return ($flavors.Count -gt 0)
+}
 
-    $backup_folder = New-Object System.Windows.Forms.FolderBrowserDialog
-    $backup_folder.Description = "Select folder where backup file will be placed."
-    $backup_folder.rootfolder = "MyComputer"
-    if ($backup_folder.ShowDialog() -eq "OK") {
-        $backup_folder_name += $backup_folder.SelectedPath
-    } else {
-        Write-Output "No backup folder selected, please try again."
-        ExitScript
-    }
+function Find-WowRoot {
+    <# Returns every World of Warcraft folder that could be found on this PC. #>
+    $candidates = New-Object System.Collections.Generic.List[string]
 
-    $backup_file_name = $user_dir.Name + $(get-date -f MM_dd_yyyy) + "-" + $(get-date -f HH_mm_ss) + ".zip"
-    $backup_file_path = Join-Path -Path $backup_folder_name -ChildPath $backup_file_name
+    if ($WowPath) { $candidates.Add((ConvertTo-WowRoot $WowPath)) }
 
-    $wtf_dir_path = Join-Path -Path $backup_dir_path -ChildPath "WTF"
-    $interface_dir_path = Join-Path -Path $backup_dir_path -ChildPath "Interface"
-
-    if (!(Test-Path $wtf_dir_path) -or !(Test-Path $interface_dir_path)) {
-        Write-Output "Error, could not find WTF or Interface directory in: $backup_dir_path"
-        ExitScript
-    }
-
-    Write-Output @(""
-    "Will backup WoW with the following settings:"
-    "--------------------------------------------------------------------------------"
-    "Source WoW Directory:        $backup_dir_path"
-    "WTF Folder:                  $wtf_dir_path"
-    "Interface Folder:            $interface_dir_path"
-    "Target Backup Directory:     $backup_folder_name"
-    "Backup File Name:            $backup_file_name"
-    "--------------------------------------------------------------------------------"
-    "")
-
-    Write-Output "Proceed with backup?"
-    Read-Host -Prompt "Press <enter> to proceed"
-    Write-Output "Compressing backup archive now, please wait..."
-
-    try {
-        $compress = @{
-            LiteralPath = $wtf_dir_path, $interface_dir_path
-            CompressionLevel = "Optimal"
-            DestinationPath = $backup_file_path
-        }
-        Compress-Archive @compress
-    } catch {
-        Write-Output "Error creating backup file. Maybe a perms issue? $backup_file_path"
-        ExitScript
-    }
-
-    Write-Output @(
-    ""
-    "Success! WoW Bakcup has completed."
-    ""
-    "Backup File:     $backup_file_path"
-    ""
+    # Battle.net writes these when it installs the game.
+    $registryKeys = @(
+        'HKLM:\SOFTWARE\WOW6432Node\Blizzard Entertainment\World of Warcraft',
+        'HKLM:\SOFTWARE\Blizzard Entertainment\World of Warcraft',
+        'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\World of Warcraft',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\World of Warcraft'
     )
-    Read-Host -Prompt "Press <enter> or close this window to exit"
+    foreach ($key in $registryKeys) {
+        $props = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+        if (-not $props) { continue }
+        foreach ($name in 'InstallPath', 'InstallLocation', 'GamePath') {
+            $value = $props.$name
+            if ($value) { $candidates.Add((ConvertTo-WowRoot $value)) }
+        }
+    }
+
+    # Common install locations on every local drive.
+    $relativePaths = @(
+        'Program Files (x86)\World of Warcraft',
+        'Program Files\World of Warcraft',
+        'World of Warcraft',
+        'Games\World of Warcraft',
+        'Battle.net\World of Warcraft',
+        'Blizzard\World of Warcraft'
+    )
+    foreach ($drive in [System.IO.DriveInfo]::GetDrives()) {
+        try {
+            if ($drive.DriveType -ne 'Fixed' -or -not $drive.IsReady) { continue }
+        } catch { continue }
+        foreach ($relative in $relativePaths) {
+            $candidates.Add((Join-Path $drive.RootDirectory.FullName $relative))
+        }
+    }
+
+    $seen = @{}
+    foreach ($candidate in $candidates) {
+        if (-not $candidate -or -not (Test-WowRoot $candidate)) { continue }
+        $full = (Get-Item -LiteralPath $candidate).FullName.TrimEnd('\', '/')
+        if ($full -match '^[A-Za-z]:$') { $full += '\' }
+        $key = $full.ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $full
+    }
 }
 
-function PerformRestore() {
-    Write-Output "Please select a backup archive to restore..."
+function Get-WowFlavors {
+    <# Lists the WoW version folders (_retail_, _classic_, ...) inside a WoW root folder. #>
+    param([Parameter(Mandatory)][string]$WowRoot)
+    $order = @($script:FlavorLabels.Keys)
+    Get-ChildItem -LiteralPath $WowRoot -Directory |
+        Where-Object { $_.Name -match $script:FlavorPattern } |
+        ForEach-Object {
+            $dir = $_
+            [pscustomobject]@{
+                Name    = $dir.Name
+                Path    = $dir.FullName
+                Label   = Get-FlavorLabel $dir.Name
+                Folders = @($script:BackupFolders | Where-Object { Test-Path -LiteralPath (Join-Path $dir.FullName $_) -PathType Container })
+            }
+        } |
+        Sort-Object @{ Expression = { $i = [array]::IndexOf($order, $_.Name.ToLowerInvariant()); if ($i -lt 0) { 999 } else { $i } } }, Name
+}
 
-    $backup_archive = New-Object -TypeName System.Windows.Forms.OpenFileDialog
-    $backup_archive.AddExtension = $true
-    $backup_archive.Filter = 'ZIP Files (*.zip)|*.zip|All Files|*.*'
-    $backup_archive.Multiselect = $false
-    $backup_archive.FilterIndex = 0
-    $backup_archive.RestoreDirectory = $true
-    $backup_archive.Title = 'Select backup file to restore'
+function New-WowBackupArchive {
+    <# Zips the WTF / Interface / Fonts folders of one WoW version folder. #>
+    param(
+        [Parameter(Mandatory)][string]$FlavorPath,
+        [Parameter(Mandatory)][string]$DestinationPath,
+        [string[]]$Folders = $script:BackupFolders
+    )
 
-    if ($backup_archive.ShowDialog() -eq 'OK') {
-        $backup_archive_path = $backup_archive.FileName
-        Write-Output "Using backup archive: $backup_archive_path"
+    $flavorDir = Get-Item -LiteralPath $FlavorPath
+    $root = $flavorDir.FullName.TrimEnd('\', '/')
+    $included = @($Folders | Where-Object { Test-Path -LiteralPath (Join-Path $root $_) -PathType Container })
+    if ($included.Count -eq 0) {
+        throw "No $($Folders -join ', ') folder found in $root. Start this version of WoW once so it creates them."
+    }
+
+    $files = @(foreach ($folder in $included) {
+            Get-ChildItem -LiteralPath (Join-Path $root $folder) -Recurse -File -Force
+        })
+
+    $skipped = New-Object System.Collections.Generic.List[string]
+    $activity = "Creating backup $(Split-Path -Leaf $DestinationPath)"
+    $zip = $null
+    $completed = $false
+    $stream = [System.IO.File]::Open($DestinationPath, [System.IO.FileMode]::CreateNew)
+    try {
+        $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create)
+
+        # A folder entry for each included folder, so even an empty folder is restored.
+        foreach ($folder in $included) { [void]$zip.CreateEntry("$folder/") }
+
+        for ($i = 0; $i -lt $files.Count; $i++) {
+            $file = $files[$i]
+            if ($i % 100 -eq 0) {
+                Write-Progress -Activity $activity -Status "$i of $($files.Count) files" -PercentComplete ([int](100 * $i / $files.Count))
+            }
+            # Zip entries always use forward slashes so the archive opens correctly everywhere.
+            $entryName = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
+            try {
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zip, $file.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+            } catch {
+                $skipped.Add($file.FullName)
+            }
+        }
+
+        $metadata = [ordered]@{
+            tool        = 'wow-backup'
+            toolVersion = $script:ToolVersion
+            flavor      = $flavorDir.Name
+            created     = (Get-Date).ToString('o')
+            folders     = $included
+        }
+        $metaEntry = $zip.CreateEntry($script:MetadataFileName)
+        $writer = New-Object System.IO.StreamWriter($metaEntry.Open())
+        try { $writer.Write(($metadata | ConvertTo-Json)) } finally { $writer.Dispose() }
+
+        $completed = $true
+    } finally {
+        Write-Progress -Activity $activity -Completed
+        if ($zip) { $zip.Dispose() }
+        if ($stream) { $stream.Dispose() }
+        if (-not $completed -and (Test-Path -LiteralPath $DestinationPath)) {
+            Remove-Item -LiteralPath $DestinationPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    [pscustomobject]@{
+        Path      = (Get-Item -LiteralPath $DestinationPath).FullName
+        Flavor    = $flavorDir.Name
+        Folders   = $included
+        FileCount = $files.Count - $skipped.Count
+        Skipped   = @($skipped)
+        Size      = (Get-Item -LiteralPath $DestinationPath).Length
+    }
+}
+
+function Get-WowBackupInfo {
+    <# Reads which WoW version and folders a backup archive contains, without extracting it. #>
+    param([Parameter(Mandatory)][string]$ArchivePath)
+
+    $metadata = $null
+    $folders = @()
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $metaEntry = $zip.GetEntry($script:MetadataFileName)
+        if ($metaEntry) {
+            $reader = New-Object System.IO.StreamReader($metaEntry.Open())
+            try { $metadata = $reader.ReadToEnd() | ConvertFrom-Json } catch { $metadata = $null } finally { $reader.Dispose() }
+        }
+        foreach ($entry in $zip.Entries) {
+            # Backups made by older versions with Compress-Archive may use backslashes.
+            $name = $entry.FullName.Replace('\', '/')
+            $top = $name.Split('/')[0]
+            if ($name.Length -le $top.Length) { continue }
+            foreach ($folder in $script:BackupFolders) {
+                if ($top -ieq $folder -and $folders -notcontains $folder) { $folders += $folder }
+            }
+        }
+    } finally {
+        $zip.Dispose()
+    }
+
+    $flavor = $null
+    if ($metadata -and $metadata.flavor -and ($metadata.flavor -match $script:FlavorPattern)) {
+        $flavor = ([string]$metadata.flavor).ToLowerInvariant()
     } else {
-        Write-Output "No backup archive chosen for restore, please try again."
-        ExitScript
+        $flavor = ConvertTo-FlavorFromFileName (Split-Path -Leaf $ArchivePath)
     }
 
-    $wow_dir = GetWowDir
-    if (-Not $wow_dir) {
-        Write-Output "No WoW installation directory selected, try again..."
-        ExitScript
+    $created = $null
+    if ($metadata) { $created = $metadata.created }
+
+    [pscustomobject]@{
+        Path    = (Get-Item -LiteralPath $ArchivePath).FullName
+        Flavor  = $flavor
+        Folders = @($script:BackupFolders | Where-Object { $folders -contains $_ })
+        Created = $created
     }
-    Write-Output "Using World of Warcraft directory: $wow_dir"
+}
 
-    $backup_file = Get-Item $backup_archive_path
-    $split = $backup_file.Name -split "_"
-    $wow_version = $split[1]
-    $wow_version_path = Join-Path -Path $wow_dir -ChildPath "_${wow_version}_"
+function Expand-WowBackupArchive {
+    <# Extracts only the WTF / Interface / Fonts entries of a backup into a folder. #>
+    param(
+        [Parameter(Mandatory)][string]$ArchivePath,
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory)][string[]]$Folders
+    )
 
-    if (!(Test-Path $wow_version_path)) {
-        Write-Output "Error, could not determine WoW version from backup file name: $backup_file.Name"
-        Write-Output "While verifying WoW version directory: $wow_version_path"
-        Write-Output "This is probably due to backup archive being renamed or not created with this tool."
-        Write-Output "Restore is currently not possible, please complete the restore manually..."
-        ExitScript
+    $separator = [System.IO.Path]::DirectorySeparatorChar
+    $destRoot = [System.IO.Path]::GetFullPath($Destination).TrimEnd('\', '/') + $separator
+    $activity = "Extracting $(Split-Path -Leaf $ArchivePath)"
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($ArchivePath)
+    try {
+        $entries = $zip.Entries
+        $count = $entries.Count
+        $i = 0
+        foreach ($entry in $entries) {
+            if ($i % 100 -eq 0) {
+                Write-Progress -Activity $activity -Status "$i of $count files" -PercentComplete ([int](100 * $i / [Math]::Max($count, 1)))
+            }
+            $i++
+
+            $name = $entry.FullName.Replace('\', '/')
+            $parts = $name.Split('/')
+            if ($parts.Count -lt 2) { continue }
+            $folder = $Folders | Where-Object { $_ -ieq $parts[0] } | Select-Object -First 1
+            if (-not $folder) { continue }
+
+            $relative = (@($folder) + $parts[1..($parts.Count - 1)]) -join $separator
+            $destPath = [System.IO.Path]::GetFullPath((Join-Path $destRoot $relative))
+            if (-not $destPath.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Backup archive contains an unsafe path and was not restored: $($entry.FullName)"
+            }
+
+            if ($name.EndsWith('/')) {
+                [void][System.IO.Directory]::CreateDirectory($destPath)
+                continue
+            }
+            [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($destPath))
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+        }
+        foreach ($folder in $Folders) {
+            [void][System.IO.Directory]::CreateDirectory((Join-Path $destRoot $folder))
+        }
+    } finally {
+        Write-Progress -Activity $activity -Completed
+        $zip.Dispose()
+    }
+}
+
+function Restore-WowBackupArchive {
+    <#
+    Replaces the folders contained in the backup inside a WoW version folder.
+    Folders that are not in the backup are left alone. The current folders are moved
+    aside first and put back if anything goes wrong.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$ArchivePath,
+        [Parameter(Mandatory)][string]$FlavorPath,
+        [switch]$KeepPrevious
+    )
+
+    $info = Get-WowBackupInfo -ArchivePath $ArchivePath
+    if ($info.Folders.Count -eq 0) {
+        throw "The archive does not contain a $($script:BackupFolders -join ', ') folder, so it is not a WoW backup."
     }
 
-    Write-Output "Using World of Warcraft version directory: $wow_version_path"
+    $target = (Get-Item -LiteralPath $FlavorPath).FullName.TrimEnd('\', '/')
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    # Extract next to the live folders (same drive) so the final step is a quick rename.
+    $staging = Join-Path $target ".wow-backup-restore-$stamp"
+    $movedAside = @()
+    $restored = @()
 
-    $wtf_dir_path = Join-Path -Path $wow_version_path -ChildPath "WTF"
-    $interface_dir_path = Join-Path -Path $wow_version_path -ChildPath "Interface"
+    [void](New-Item -ItemType Directory -Path $staging)
+    try {
+        Expand-WowBackupArchive -ArchivePath $info.Path -Destination $staging -Folders $info.Folders
 
-    if (!(Test-Path $wtf_dir_path) -or !(Test-Path $interface_dir_path)) {
-        Write-Output "Error, could not find WTF or Interface directory in: $backup_dir_path"
-        ExitScript
+        try {
+            foreach ($folder in $info.Folders) {
+                $live = Join-Path $target $folder
+                if (Test-Path -LiteralPath $live) {
+                    $asideName = "$folder.pre-restore-$stamp"
+                    Rename-Item -LiteralPath $live -NewName $asideName
+                    $movedAside += [pscustomobject]@{ Live = $live; Aside = (Join-Path $target $asideName) }
+                }
+                Move-Item -LiteralPath (Join-Path $staging $folder) -Destination $live
+                $restored += $live
+            }
+        } catch {
+            $failure = $_.Exception.Message
+            foreach ($path in $restored) {
+                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            $notRolledBack = @()
+            foreach ($moved in $movedAside) {
+                if (-not (Test-Path -LiteralPath $moved.Live)) {
+                    Rename-Item -LiteralPath $moved.Aside -NewName (Split-Path -Leaf $moved.Live) -ErrorAction SilentlyContinue
+                }
+                if (Test-Path -LiteralPath $moved.Aside) { $notRolledBack += $moved.Aside }
+            }
+            $message = "Restore failed and was rolled back: $failure"
+            if ($notRolledBack.Count -gt 0) {
+                $message += " Your previous folders could not all be put back and are still here: $($notRolledBack -join '; ')"
+            }
+            throw $message
+        }
+    } finally {
+        if (Test-Path -LiteralPath $staging) {
+            Remove-Item -LiteralPath $staging -Recurse -Force -ErrorAction SilentlyContinue
+        }
     }
 
-    Write-Output "Using World of Warcraft WTF directory: $wtf_dir_path"
-    Write-Output "Using World of Warcraft Interface directory: $interface_dir_path"
+    $leftovers = @()
+    foreach ($moved in $movedAside) {
+        if ($KeepPrevious) { $leftovers += $moved.Aside; continue }
+        try {
+            Remove-Item -LiteralPath $moved.Aside -Recurse -Force
+        } catch {
+            $leftovers += $moved.Aside
+        }
+    }
 
-    Write-Output @(""
-    "Will restore WoW with the following settings:"
-    "--------------------------------------------------------------------------------"
-    "Backup File Path:                 $backup_file"
-    "WoW Directory:                    $wow_version_path"
-    "WTF Folder (will replace):        $wtf_dir_path"
-    "Interface Folder (will replace):  $interface_dir_path"
-    "--------------------------------------------------------------------------------"
-    ""
-    "Please review the abote details! Note the folders being removed/restored."
-    "")
+    [pscustomobject]@{
+        Target    = $target
+        Folders   = $info.Folders
+        Leftovers = $leftovers
+    }
+}
+
+function Get-RunningWow {
+    # Wow.exe, WowClassic.exe and their PTR/beta variants (WowT, WowB, WowClassicT, ...).
+    @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -cmatch '^Wow(Classic)?[A-Z]?(-64)?$' })
+}
+
+function Format-Size {
+    param([long]$Bytes)
+    if ($Bytes -ge 1GB) { return '{0:N2} GB' -f ($Bytes / 1GB) }
+    if ($Bytes -ge 1MB) { return '{0:N1} MB' -f ($Bytes / 1MB) }
+    if ($Bytes -ge 1KB) { return '{0:N0} KB' -f ($Bytes / 1KB) }
+    return "$Bytes bytes"
+}
+
+#endregion
+
+#region User interface
+
+function Exit-Script {
+    param([int]$Code = 0)
+    Write-Host ""
+    [void](Read-Host "Press <enter> or close this window to exit")
+    exit $Code
+}
+
+function Read-Answer {
+    param([string]$Prompt)
+    return "$(Read-Host $Prompt)".Trim().Trim('"')
+}
+
+function Show-Menu {
+    <# Numbered console menu. Returns the 0-based index, or -1 when "Browse" was chosen. #>
+    param([string]$Title, [string[]]$Items, [switch]$AllowBrowse)
+    Write-Host ""
+    Write-Host $Title -ForegroundColor Cyan
+    for ($i = 0; $i -lt $Items.Count; $i++) {
+        Write-Host ("  {0}. {1}" -f ($i + 1), $Items[$i])
+    }
+    if ($AllowBrowse) { Write-Host "  B. Browse for a different folder..." }
+    Write-Host "  Q. Quit"
+    Write-Host ""
+
+    $prompt = if ($Items.Count -eq 1) { "Enter your choice (press <enter> for 1)" } else { "Enter your choice" }
+    while ($true) {
+        $answer = Read-Answer $prompt
+        if ($answer -eq '' -and $Items.Count -eq 1) { return 0 }
+        if ($answer -ieq 'q') { Exit-Script }
+        if ($AllowBrowse -and $answer -ieq 'b') { return -1 }
+        $number = 0
+        if ([int]::TryParse($answer, [ref]$number) -and $number -ge 1 -and $number -le $Items.Count) {
+            return $number - 1
+        }
+        Write-Host "Invalid choice, please try again." -ForegroundColor Yellow
+    }
+}
+
+function Show-WinFormsDialog {
+    <# Shows a dialog on top of the console window (Windows Terminal otherwise hides it). #>
+    param($Dialog)
+    $owner = New-Object System.Windows.Forms.Form
+    $owner.TopMost = $true
+    $owner.ShowInTaskbar = $false
+    try {
+        return $Dialog.ShowDialog($owner)
+    } finally {
+        $owner.Dispose()
+    }
+}
+
+function Select-FolderDialog {
+    param([string]$Description, [string]$InitialPath)
+    $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dialog.Description = $Description
+    $dialog.ShowNewFolderButton = $true
+    if ($dialog.PSObject.Properties['UseDescriptionForTitle']) { $dialog.UseDescriptionForTitle = $true }
+    if ($InitialPath -and (Test-Path -LiteralPath $InitialPath)) { $dialog.SelectedPath = $InitialPath }
+    try {
+        if ((Show-WinFormsDialog $dialog) -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $dialog.SelectedPath
+        }
+        return $null
+    } finally {
+        $dialog.Dispose()
+    }
+}
+
+function Select-FileDialog {
+    param([string]$Title, [string]$InitialPath)
+    $dialog = New-Object System.Windows.Forms.OpenFileDialog
+    $dialog.Title = $Title
+    $dialog.Filter = 'ZIP Files (*.zip)|*.zip|All Files (*.*)|*.*'
+    $dialog.Multiselect = $false
+    $dialog.RestoreDirectory = $true
+    if ($InitialPath -and (Test-Path -LiteralPath $InitialPath)) { $dialog.InitialDirectory = $InitialPath }
+    try {
+        if ((Show-WinFormsDialog $dialog) -eq [System.Windows.Forms.DialogResult]::OK) {
+            return $dialog.FileName
+        }
+        return $null
+    } finally {
+        $dialog.Dispose()
+    }
+}
+
+function Get-DefaultBackupFolder {
+    Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'WoW Backups'
+}
+
+function Select-WowRoot {
+    Write-Host ""
+    Write-Host "Looking for World of Warcraft..."
+    $found = @(Find-WowRoot)
+    if ($found.Count -gt 0) {
+        $choice = Show-Menu -Title "World of Warcraft installation:" -Items $found -AllowBrowse
+        if ($choice -ge 0) { return $found[$choice] }
+    } else {
+        Write-Host "Could not find World of Warcraft automatically, please select its folder." -ForegroundColor Yellow
+    }
+
+    while ($true) {
+        $path = Select-FolderDialog -Description "Select your World of Warcraft folder (the one that contains _retail_, _classic_, ...)."
+        if (-not $path) { throw "No World of Warcraft folder selected." }
+        $root = ConvertTo-WowRoot $path
+        if (Test-WowRoot $root) { return (Get-Item -LiteralPath $root).FullName }
+        Write-Host "No WoW version folders (_retail_, _classic_, ...) found in: $path" -ForegroundColor Yellow
+        Write-Host "Please select the main World of Warcraft folder." -ForegroundColor Yellow
+    }
+}
+
+function Format-FlavorItem {
+    param($Flavor)
+    $label = if ($Flavor.Label) { $Flavor.Label } else { 'Unknown version' }
+    $folders = if ($Flavor.Folders.Count -gt 0) { $Flavor.Folders -join ', ' } else { 'no settings yet' }
+    return ('{0,-20} {1,-28} [{2}]' -f $Flavor.Name, $label, $folders)
+}
+
+function Wait-WowClosed {
+    while ($true) {
+        $running = Get-RunningWow
+        if ($running.Count -eq 0) { return }
+        $names = ($running | ForEach-Object { "$($_.ProcessName).exe" } | Sort-Object -Unique) -join ', '
+        Write-Host ""
+        Write-Host "World of Warcraft is still running ($names)." -ForegroundColor Yellow
+        Write-Host "Please exit the game completely. WoW saves your settings to the WTF folder when it closes." -ForegroundColor Yellow
+        $answer = Read-Answer "Press <enter> to check again, or type Q to quit"
+        if ($answer -ieq 'q') { Exit-Script }
+    }
+}
+
+function Invoke-BackupWizard {
+    $wowRoot = Select-WowRoot
+    Write-Host "Using World of Warcraft folder: $wowRoot"
+
+    $flavors = @(Get-WowFlavors -WowRoot $wowRoot | Where-Object { $_.Folders.Count -gt 0 })
+    if ($flavors.Count -eq 0) {
+        throw "No WoW version in $wowRoot has a WTF, Interface or Fonts folder yet. Start the game once first."
+    }
+    $choice = Show-Menu -Title "Choose the version of WoW to back up:" -Items @($flavors | ForEach-Object { Format-FlavorItem $_ })
+    $flavor = $flavors[$choice]
+
+    Wait-WowClosed
+
+    $destination = Get-DefaultBackupFolder
+    Write-Host ""
+    Write-Host "The backup will be saved in: $destination"
+    $answer = Read-Answer "Press <enter> to use this folder, or type B to browse for a different one"
+    if ($answer -ieq 'b') {
+        $initial = if (Test-Path -LiteralPath $destination) { $destination } else { [Environment]::GetFolderPath('MyDocuments') }
+        $destination = Select-FolderDialog -Description "Select the folder where the backup file will be saved." -InitialPath $initial
+        if (-not $destination) { throw "No backup folder selected." }
+    }
+
+    $fileName = "$($flavor.Name)$(Get-Date -Format 'yyyy-MM-dd_HH-mm-ss').zip"
+    $filePath = Join-Path $destination $fileName
+
+    Write-Host ""
+    Write-Host "Will back up WoW with the following settings:"
+    Write-Host "--------------------------------------------------------------------------------"
+    Write-Host "WoW Version:        $($flavor.Name) $($flavor.Label)"
+    Write-Host "Source Folder:      $($flavor.Path)"
+    Write-Host "Folders:            $($flavor.Folders -join ', ')"
+    Write-Host "Backup Folder:      $destination"
+    Write-Host "Backup File Name:   $fileName"
+    Write-Host "--------------------------------------------------------------------------------"
+    Write-Host ""
+    $answer = Read-Answer "Press <enter> to start the backup, or type Q to quit"
+    if ($answer -ieq 'q') { Exit-Script }
+
+    Wait-WowClosed
+    if (-not (Test-Path -LiteralPath $destination)) {
+        [void](New-Item -ItemType Directory -Path $destination)
+    }
+
+    Write-Host "Creating backup archive, please wait..."
+    $result = New-WowBackupArchive -FlavorPath $flavor.Path -DestinationPath $filePath
+
+    Write-Host ""
+    Write-Host "Success! WoW backup has completed." -ForegroundColor Green
+    Write-Host ""
+    Write-Host "Backup File:   $($result.Path)"
+    Write-Host "Size:          $(Format-Size $result.Size) ($($result.FileCount) files)"
+    if ($result.Skipped.Count -gt 0) {
+        Write-Host ""
+        Write-Host "$($result.Skipped.Count) file(s) could not be read and were skipped:" -ForegroundColor Yellow
+        $result.Skipped | Select-Object -First 10 | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
+    }
+}
+
+function Invoke-RestoreWizard {
+    Write-Host ""
+    Write-Host "Please select the backup archive to restore..."
+    $initial = Get-DefaultBackupFolder
+    if (-not (Test-Path -LiteralPath $initial)) { $initial = [Environment]::GetFolderPath('MyDocuments') }
+    $archivePath = Select-FileDialog -Title "Select the backup file to restore" -InitialPath $initial
+    if (-not $archivePath) { throw "No backup archive selected." }
+    Write-Host "Using backup archive: $archivePath"
+
+    $info = Get-WowBackupInfo -ArchivePath $archivePath
+    if ($info.Folders.Count -eq 0) {
+        throw "This archive does not contain a WTF, Interface or Fonts folder, so it is not a WoW backup."
+    }
+
+    $wowRoot = Select-WowRoot
+    Write-Host "Using World of Warcraft folder: $wowRoot"
+
+    $flavors = @(Get-WowFlavors -WowRoot $wowRoot)
+    $flavor = $flavors | Where-Object { $_.Name -ieq $info.Flavor } | Select-Object -First 1
+    if ($flavor) {
+        Write-Host "Backup is for $($flavor.Name) $($flavor.Label)"
+    } else {
+        Write-Host ""
+        if ($info.Flavor) {
+            Write-Host "This backup is for $($info.Flavor), which is not installed in $wowRoot." -ForegroundColor Yellow
+            Write-Host "Install it and start it once, or choose a different version to restore into." -ForegroundColor Yellow
+        } else {
+            Write-Host "Could not tell which WoW version this backup is for (the file may have been renamed)." -ForegroundColor Yellow
+        }
+        $choice = Show-Menu -Title "Choose the version of WoW to restore into:" -Items @($flavors | ForEach-Object { Format-FlavorItem $_ })
+        $flavor = $flavors[$choice]
+    }
+
+    Wait-WowClosed
+
+    Write-Host ""
+    Write-Host "Will restore WoW with the following settings:"
+    Write-Host "--------------------------------------------------------------------------------"
+    Write-Host "Backup File:        $($info.Path)"
+    if ($info.Created) {
+        Write-Host "Backup Created:     $($info.Created)"
+    }
+    Write-Host "Restore Into:       $($flavor.Path)"
+    foreach ($folder in $info.Folders) {
+        $state = if (Test-Path -LiteralPath (Join-Path $flavor.Path $folder)) { 'will be REPLACED' } else { 'will be created' }
+        Write-Host ("{0,-20}{1}" -f "$folder Folder:", "$(Join-Path $flavor.Path $folder) ($state)")
+    }
+    Write-Host "--------------------------------------------------------------------------------"
+    Write-Host ""
+    Write-Host "Please review the details above! The folders listed will be replaced by the backup."
+    Write-Host ""
 
     do {
-        $action = Read-Host 'To proceed with the restore type "proceed"'
-    } while ("proceed" -ne $action.Trim('"').ToLower())
+        $answer = Read-Answer 'To start the restore type "proceed", or type Q to quit'
+        if ($answer -ieq 'q') { Exit-Script }
+    } while ($answer -ine 'proceed')
 
-    $temp_dir = New-Item -Force -Path $env:TEMP -Name "wow-restore" -ItemType "directory"
+    Wait-WowClosed
+    Write-Host "Restoring backup, please wait..."
+    $result = Restore-WowBackupArchive -ArchivePath $info.Path -FlavorPath $flavor.Path
 
-    if ($temp_dir.GetFiles() -or $temp_dir.GetDirectories()) {
-        Write-Output "Removing and re-creating existing temp directory: $temp_dir"
-        $temp_dir.Delete($True)
-        $temp_dir = New-Item -Force -Path $env:TEMP -Name "wow-restore" -ItemType "directory"
+    Write-Host ""
+    Write-Host "Success! WoW restore has completed." -ForegroundColor Green
+    Write-Host "Restored $($result.Folders -join ', ') into $($result.Target)"
+    if ($result.Leftovers.Count -gt 0) {
+        Write-Host ""
+        Write-Host "Your previous folders could not be deleted, you can remove them manually:" -ForegroundColor Yellow
+        $result.Leftovers | ForEach-Object { Write-Host "  $_" -ForegroundColor Yellow }
     }
-
-    try {
-        Write-Output "Extracting backup archive to temp directory: $temp_dir"
-        Expand-Archive -literalpath $backup_file -destinationpath $temp_dir.FullName
-    } catch {
-        Write-Output "Error extracting backup archive to: $temp_dir"
-        $temp_dir.Delete($True)
-        ExitScript
-    }
-
-    $wtf_backup_path = Join-Path -Path $wow_version_path -ChildPath "WTF"
-    $interface_backup_path = Join-Path -Path $wow_version_path -ChildPath "Interface"
-    if (!(Test-Path $wtf_backup_path) -or !(Test-Path $interface_backup_path)) {
-        Write-Output "Error, could not find WTF or Interface directory in backup archive:"
-        Get-ChildItem $temp_dir
-        $temp_dir.Delete($True)
-        ExitScript
-    }
-
-    try {
-        Write-Output "Removing WTF directory: $wtf_dir_path"
-        Remove-Item -Recurse -Force $wtf_dir_path
-        Write-Output "Removing Interface directory: $interface_dir_path"
-        Remove-Item -Recurse -Force $interface_dir_path
-    } catch {
-        Write-Output "Fatal Error removing WTF or Interface directory."
-        Write-Output "Manual resolution required! Temp directory not deleted: $temp_dir"
-        ExitScript
-    }
-
-    try {
-        Write-Output "Restoring backup from:"
-        Get-ChildItem $temp_dir
-        Write-Output "`nTo destination: $wow_version_path"
-        Move-Item -Path "$temp_dir\*" -Destination $wow_version_path
-    } catch {
-        Write-Output "Fatal Error copying backup files into live directory."
-        Write-Output "Manual resolution required! Temp directory not deleted: $temp_dir"
-        ExitScript
-    }
-
-    Write-Output "Cleaning up temp directory: $temp_dir"
-    $temp_dir.Delete($True)
-
-    Write-Output "`nSuccess! WoW Restore has completed.`n"
-    Read-Host -Prompt "Press <enter> or close this window to exit"
 }
 
-Write-Host @"
+function Write-ErrorHint {
+    param($ErrorRecord)
+    $exception = $ErrorRecord.Exception
+    $denied = $false
+    while ($exception) {
+        if ($exception -is [System.UnauthorizedAccessException]) { $denied = $true }
+        $exception = $exception.InnerException
+    }
+    if ($denied) {
+        Write-Host ""
+        Write-Host "Windows denied access to a file or folder. Things to try:" -ForegroundColor Yellow
+        Write-Host "  - If 'Controlled folder access' is on in Windows Security, allow this app or pick another folder." -ForegroundColor Yellow
+        Write-Host "  - Close WoW, Battle.net and any addon manager, then try again." -ForegroundColor Yellow
+        Write-Host "  - If WoW is installed under Program Files, try running this as administrator." -ForegroundColor Yellow
+    }
+}
 
-Welcome to the wow-back and restore utility.
+function Start-WowBackup {
+    Write-Host ""
+    Write-Host "WoW Backup and Restore v$($script:ToolVersion)" -ForegroundColor Cyan
+    Write-Host "Backs up your WTF (settings), Interface (addons) and Fonts folders."
 
-1.  Backup   -  Create a new backup file.
-2.  Restore  -  Restore WoW from a backup file.
+    $choice = Show-Menu -Title "What would you like to do?" -Items @(
+        'Backup   -  Create a new backup file',
+        'Restore  -  Restore WoW from a backup file'
+    )
 
-"@
+    try {
+        if ($choice -eq 0) { Invoke-BackupWizard } else { Invoke-RestoreWizard }
+    } catch {
+        Write-Host ""
+        Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
+        Write-ErrorHint $_
+        Exit-Script 1
+    }
+    Exit-Script
+}
 
-do {
-    $action = Read-Host "Please enter 1 or 2 to proceed"
-} while (1..2 -NotContains $action)
+#endregion
 
-if ($action -eq 1) {
-    PerformBackup
-} elseif ($action -eq 2) {
-    PerformRestore
+# Run the menu unless the script is dot-sourced (the tests do that to load the functions).
+if ($MyInvocation.InvocationName -ne '.') {
+    Start-WowBackup
 }
