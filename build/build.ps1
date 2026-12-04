@@ -14,7 +14,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-Set-Location $PSScriptRoot
+# Pinned so a release is always compiled with the PS2EXE version it was tested with.
+$ps2exe_version = "1.0.18"
 
 $source_file = Join-Path $PSScriptRoot "..\wow-backup.ps1"
 $output_file = Join-Path $PSScriptRoot "WoW-Backup.exe"
@@ -27,11 +28,11 @@ if (-not $Version) {
     $Version = $match.Matches[0].Groups[1].Value
 }
 
-if (-not (Get-Module -ListAvailable -Name ps2exe)) {
-    Write-Output "Installing the ps2exe module for the current user..."
-    Install-Module -Name ps2exe -Scope CurrentUser -Force
+if (-not (Get-Module -ListAvailable -Name ps2exe | Where-Object { $_.Version -eq [version]$ps2exe_version })) {
+    Write-Output "Installing the ps2exe module $ps2exe_version for the current user..."
+    Install-Module -Name ps2exe -RequiredVersion $ps2exe_version -Scope CurrentUser -Force
 }
-Import-Module ps2exe
+Import-Module ps2exe -RequiredVersion $ps2exe_version
 
 if (Test-Path -LiteralPath $output_file) {
     Remove-Item -LiteralPath $output_file -Force

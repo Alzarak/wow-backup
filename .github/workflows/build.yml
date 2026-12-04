@@ -59,7 +59,14 @@ jobs:
         run: |
           Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
           if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            ./build/build.ps1 -Version $env:REF_NAME.TrimStart('v')
+            # File versions are numbers only, so drop a pre-release suffix like "-rc1".
+            $version = $env:REF_NAME.TrimStart('v') -replace '-.*$', ''
+            $match = Select-String -LiteralPath wow-backup.ps1 -Pattern "\`$script:ToolVersion\s*=\s*'([^']+)'" | Select-Object -First 1
+            $toolVersion = if ($match) { $match.Matches[0].Groups[1].Value } else { '' }
+            if ($version -ne $toolVersion) {
+              throw "Tag $env:REF_NAME does not match `$script:ToolVersion '$toolVersion' in wow-backup.ps1. Update one of them."
+            }
+            ./build/build.ps1 -Version $version
           } else {
             ./build/build.ps1
           }

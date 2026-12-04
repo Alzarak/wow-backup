@@ -185,6 +185,7 @@ function New-WowBackupArchive {
     $activity = "Creating backup $(Split-Path -Leaf $DestinationPath)"
     $zip = $null
     $completed = $false
+    $closeError = $null
     $stream = [System.IO.File]::Open($DestinationPath, [System.IO.FileMode]::CreateNew)
     try {
         $zip = [System.IO.Compression.ZipArchive]::new($stream, [System.IO.Compression.ZipArchiveMode]::Create)
@@ -199,11 +200,20 @@ function New-WowBackupArchive {
             }
             # Zip entries always use forward slashes so the archive opens correctly everywhere.
             $entryName = $file.FullName.Substring($root.Length + 1).Replace('\', '/')
+            # Only a file that cannot be opened is skipped; errors writing the archive abort the backup.
             try {
-                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
-                    $zip, $file.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+                $source = New-Object System.IO.FileStream($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
             } catch {
                 $skipped.Add($file.FullName)
+                continue
+            }
+            try {
+                $entry = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
+                try { $entry.LastWriteTime = $file.LastWriteTime } catch { }  # zip dates only cover 1980-2107
+                $entryStream = $entry.Open()
+                try { $source.CopyTo($entryStream) } finally { $entryStream.Dispose() }
+            } finally {
+                $source.Dispose()
             }
         }
 
@@ -221,12 +231,14 @@ function New-WowBackupArchive {
         $completed = $true
     } finally {
         Write-Progress -Activity $activity -Completed
-        if ($zip) { $zip.Dispose() }
-        if ($stream) { $stream.Dispose() }
+        # Closing the zip writes its central directory, so the backup only counts once both closes succeed.
+        try { if ($zip) { $zip.Dispose() } } catch { $completed = $false; if (-not $closeError) { $closeError = $_ } }
+        try { if ($stream) { $stream.Dispose() } } catch { $completed = $false; if (-not $closeError) { $closeError = $_ } }
         if (-not $completed -and (Test-Path -LiteralPath $DestinationPath)) {
             Remove-Item -LiteralPath $DestinationPath -Force -ErrorAction SilentlyContinue
         }
     }
+    if ($closeError) { throw $closeError }
 
     [pscustomobject]@{
         Path      = (Get-Item -LiteralPath $DestinationPath).FullName
@@ -307,11 +319,15 @@ function Expand-WowBackupArchive {
             $name = $entry.FullName.Replace('\', '/')
             $parts = $name.Split('/')
             if ($parts.Count -lt 2) { continue }
-            $folder = $Folders | Where-Object { $_ -ieq $parts[0] } | Select-Object -First 1
+            # Plain loops and .NET calls here: per-entry pipelines are very slow on large addon folders.
+            $folder = $null
+            foreach ($candidate in $Folders) {
+                if ($candidate -ieq $parts[0]) { $folder = $candidate; break }
+            }
             if (-not $folder) { continue }
 
             $relative = (@($folder) + $parts[1..($parts.Count - 1)]) -join $separator
-            $destPath = [System.IO.Path]::GetFullPath((Join-Path $destRoot $relative))
+            $destPath = [System.IO.Path]::GetFullPath([System.IO.Path]::Combine($destRoot, $relative))
             if (-not $destPath.StartsWith($destRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
                 throw "Backup archive contains an unsafe path and was not restored: $($entry.FullName)"
             }
@@ -330,6 +346,27 @@ function Expand-WowBackupArchive {
         Write-Progress -Activity $activity -Completed
         $zip.Dispose()
     }
+}
+
+function Remove-DirectoryNoFollow {
+    <#
+    Deletes a folder tree without following symbolic links or junctions: a link is removed,
+    never what it points to. Remove-Item -Recurse follows them in Windows PowerShell 5.1.
+    #>
+    param([Parameter(Mandatory)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        [System.IO.Directory]::Delete($item.FullName, $false)
+        return
+    }
+    foreach ($child in @(Get-ChildItem -LiteralPath $item.FullName -Force)) {
+        if ($child.PSIsContainer) {
+            Remove-DirectoryNoFollow -Path $child.FullName
+        } else {
+            Remove-Item -LiteralPath $child.FullName -Force
+        }
+    }
+    Remove-Item -LiteralPath $item.FullName -Force
 }
 
 function Restore-WowBackupArchive {
@@ -399,7 +436,7 @@ function Restore-WowBackupArchive {
     foreach ($moved in $movedAside) {
         if ($KeepPrevious) { $leftovers += $moved.Aside; continue }
         try {
-            Remove-Item -LiteralPath $moved.Aside -Recurse -Force
+            Remove-DirectoryNoFollow -Path $moved.Aside
         } catch {
             $leftovers += $moved.Aside
         }
