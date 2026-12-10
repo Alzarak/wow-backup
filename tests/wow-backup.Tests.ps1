@@ -214,3 +214,33 @@ Describe 'Restore' {
         { Restore-WowBackupArchive -ArchivePath $zipPath -FlavorPath (Join-Path $wow '_retail_') } | Should -Throw '*not a WoW backup*'
     }
 }
+
+Describe 'Initialize-BackupFolder' {
+    It 'creates missing folders and returns the full path' {
+        $target = Join-Path $TestDrive 'Documents\WoW Backups'
+        $result = Initialize-BackupFolder -Path $target
+        $result | Should -Be ([System.IO.Path]::GetFullPath($target))
+        Test-Path -LiteralPath $target -PathType Container | Should -BeTrue
+    }
+
+    It 'accepts a folder that already exists' {
+        $target = Join-Path $TestDrive 'Existing Backups'
+        [void](New-Item -ItemType Directory -Path $target)
+        Initialize-BackupFolder -Path $target | Should -Be ([System.IO.Path]::GetFullPath($target))
+    }
+
+    It 'names the full path when the folder cannot be created' {
+        $blocker = Join-Path $TestDrive 'not-a-folder'
+        Set-Content -LiteralPath $blocker -Value 'x'
+        $target = Join-Path $blocker 'WoW Backups'
+        { Initialize-BackupFolder -Path $target } | Should -Throw "*$([System.IO.Path]::GetFullPath($target))*"
+        { Initialize-BackupFolder -Path $blocker } | Should -Throw "*$([System.IO.Path]::GetFullPath($blocker))*"
+    }
+}
+
+Describe 'Get-InnermostErrorMessage' {
+    It 'unwraps PowerShell method-call errors' {
+        try { [System.IO.File]::ReadAllText((Join-Path $TestDrive 'missing.txt')) } catch { $record = $_ }
+        Get-InnermostErrorMessage $record | Should -Not -BeLike 'Exception calling*'
+    }
+}

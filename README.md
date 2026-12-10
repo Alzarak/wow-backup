@@ -65,7 +65,11 @@ Restoring on a new PC works best when you log in with the same Battle.net accoun
 
 ## Troubleshooting
 
-- **"Access denied" errors:** if *Controlled folder access* is enabled in Windows Security, allow the app
+- **"Could not find file 'WoW Backups'" or "Access denied" when saving a backup:** this is usually Windows Security's
+  *Controlled folder access* stopping the app from writing to Documents. Allow it under **Windows Security > Virus & threat
+  protection > Ransomware protection > Allow an app through Controlled folder access**, or type `B` when asked and save
+  the backup somewhere else, such as `C:\WoW Backups` or another drive.
+- **Other "Access denied" errors:** if *Controlled folder access* is enabled in Windows Security, allow the app
   (or PowerShell) or save the backup outside your Documents folder. Close Battle.net and addon managers, and if WoW
   is installed under `Program Files` try running as administrator.
 - **Script won't run / "running scripts is disabled":** use the `-ExecutionPolicy Bypass` command above, or
