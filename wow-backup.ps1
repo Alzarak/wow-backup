@@ -25,7 +25,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-$script:ToolVersion = '2.0.0'
+$script:ToolVersion = '2.0.1'
 $script:BackupFolders = @('WTF', 'Interface', 'Fonts')
 $script:MetadataFileName = 'wow-backup.json'
 $script:FlavorPattern = '^_[A-Za-z0-9_]+_$'
@@ -454,6 +454,32 @@ function Get-RunningWow {
     @(Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -cmatch '^Wow(Classic)?[A-Z]?(-64)?$' })
 }
 
+function Get-InnermostErrorMessage {
+    <# The useful message of an error, without PowerShell's "Exception calling ..." wrappers. #>
+    param($ErrorRecord)
+    $exception = $ErrorRecord
+    if ($ErrorRecord -is [System.Management.Automation.ErrorRecord]) { $exception = $ErrorRecord.Exception }
+    while ($exception.InnerException) { $exception = $exception.InnerException }
+    return $exception.Message
+}
+
+function Initialize-BackupFolder {
+    <# Creates the backup folder if needed and returns its full path. Errors name the full path. #>
+    param([Parameter(Mandatory)][string]$Path)
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if (Test-Path -LiteralPath $full -PathType Leaf) {
+        throw [System.IO.IOException]::new("A file named '$full' is in the way of the backup folder.")
+    }
+    try {
+        [void][System.IO.Directory]::CreateDirectory($full)
+    } catch {
+        $inner = $_.Exception
+        while ($inner.InnerException) { $inner = $inner.InnerException }
+        throw [System.IO.IOException]::new("Could not create the backup folder '$full': $($inner.Message)", $inner)
+    }
+    return $full
+}
+
 function Format-Size {
     param([long]$Bytes)
     if ($Bytes -ge 1GB) { return '{0:N2} GB' -f ($Bytes / 1GB) }
@@ -636,13 +662,33 @@ function Invoke-BackupWizard {
     $answer = Read-Answer "Press <enter> to start the backup, or type Q to quit"
     if ($answer -ieq 'q') { Exit-Script }
 
-    Wait-WowClosed
-    if (-not (Test-Path -LiteralPath $destination)) {
-        [void](New-Item -ItemType Directory -Path $destination)
+    $result = $null
+    while (-not $result) {
+        Wait-WowClosed
+        try {
+            $destination = Initialize-BackupFolder -Path $destination
+            $filePath = Join-Path $destination $fileName
+            Write-Host "Creating backup archive, please wait..."
+            $result = New-WowBackupArchive -FlavorPath $flavor.Path -DestinationPath $filePath
+        } catch {
+            Write-Host ""
+            Write-Host "Could not save the backup in: $destination" -ForegroundColor Red
+            Write-Host "  $(Get-InnermostErrorMessage $_)" -ForegroundColor Red
+            Write-Host ""
+            Write-Host "Windows Security's 'Controlled folder access' often blocks apps from saving in Documents," -ForegroundColor Yellow
+            Write-Host "Desktop and Pictures, and reports it as a missing file. Either allow this app under" -ForegroundColor Yellow
+            Write-Host "Windows Security > Virus & threat protection > Ransomware protection > Allow an app," -ForegroundColor Yellow
+            Write-Host "or save the backup somewhere else, such as C:\WoW Backups or another drive." -ForegroundColor Yellow
+            Write-Host ""
+            $answer = Read-Answer "Type B to choose a different folder, press <enter> to try again, or type Q to quit"
+            if ($answer -ieq 'q') { Exit-Script 1 }
+            if ($answer -ieq 'b') {
+                $picked = Select-FolderDialog -Description "Select the folder where the backup file will be saved." -InitialPath ([Environment]::GetFolderPath('MyComputer'))
+                if (-not $picked) { throw "No backup folder selected." }
+                $destination = $picked
+            }
+        }
     }
-
-    Write-Host "Creating backup archive, please wait..."
-    $result = New-WowBackupArchive -FlavorPath $flavor.Path -DestinationPath $filePath
 
     Write-Host ""
     Write-Host "Success! WoW backup has completed." -ForegroundColor Green
